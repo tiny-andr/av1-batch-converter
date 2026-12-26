@@ -1360,6 +1360,7 @@ impl ConverterApp {
         app.start_probe_pass(startup_video, true);
         app.start_update_check();
         update::cleanup_old_binaries();
+        update::cleanup_stale_staging();
         // Paused encoders live only in memory. There is deliberately no
         // session restore: an unfinished batch does not survive quitting.
         if !initial_paths.is_empty() {

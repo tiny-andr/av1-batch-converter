@@ -66,7 +66,7 @@ if errorlevel 1 (
     echo [ERROR] Inno Setup compilation failed
     goto :fail
 )
-set "INSTALLER=dist\AnqueVideoConverter-Setup-%APP_VERSION%.exe"
+set "INSTALLER=dist\AnqueVideoConverter-v%APP_VERSION%-win-x64.exe"
 if not exist "%INSTALLER%" (
     echo [ERROR] installer was not produced: %INSTALLER%
     goto :fail

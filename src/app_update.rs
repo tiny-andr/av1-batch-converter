@@ -171,20 +171,9 @@ impl ConverterApp {
             return;
         }
         let Some(manifest) = self.update_manifest.clone() else { return };
-        let target = match std::env::current_exe() {
-            Ok(path) => path,
-            Err(e) => {
-                self.update_failure = Some(UpdateFailure {
-                    stage: UpdateStage::Install,
-                    version: Some(manifest.version.to_string()),
-                    detail: format!("cannot locate the running executable: {e}"),
-                });
-                return;
-            }
-        };
         self.update_failure = None;
         self.update_phase = UpdatePhase::Downloading { received: 0, total: manifest.asset.size };
-        self.update_rx = Some(update::spawn_install(manifest, target, update::CURRENT_VERSION.to_string()));
+        self.update_rx = Some(update::spawn_install(manifest, update::CURRENT_VERSION.to_string()));
         ctx.request_repaint();
     }
 
@@ -244,8 +233,9 @@ impl ConverterApp {
                     self.update_phase = UpdatePhase::Restarting;
                     self.update_rx = None;
                     ctx.request_repaint();
-                    // The replacement process is already running with the report.
-                    // Let this older image exit; Windows permits replacing a running exe.
+                    // The verified installer is running and waits for this PID.
+                    // Close through the normal viewport path so it can replace
+                    // files; Setup relaunches the new version with the report.
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 UpdaterEvent::Failed { stage, version, error } => {

@@ -2,8 +2,10 @@
 ; Build: build.bat (passes /DMyAppVersion=<version>) or:
 ; "C:\Users\Administrator\InnoSetup6\ISCC.exe" /DMyAppVersion=1.0.4 installer\anque-video-converter.iss
 
+; No fallback version: a compile without the Cargo.toml-derived /DMyAppVersion
+; must fail instead of silently producing an installer named for 0.0.0.
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.0"
+  #error MyAppVersion is not defined. Compile through build.bat or pass /DMyAppVersion=<x.y.z>.
 #endif
 
 #define MyAppName "Anque Video Converter"
@@ -30,7 +32,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 LicenseFile=..\LICENSE
 OutputDir=..\dist
-OutputBaseFilename=AnqueVideoConverter-Setup-{#MyAppVersion}
+OutputBaseFilename=AnqueVideoConverter-v{#MyAppVersion}-win-x64
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\{#MyAppExe}
 UninstallDisplayName={#MyAppName}
@@ -56,12 +58,15 @@ Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 chinesesimplified.AutostartTask=开机时自动启动 {#MyAppName}
 chinesesimplified.ShellMenuLabel=使用 {#MyAppName} 打开
 chinesesimplified.UninstallKillFailed=无法结束正在从安装目录运行的程序，卸载已取消，尚未删除任何文件。
+chinesesimplified.WaitForExitFailed=正在运行的程序没有及时退出，更新已取消，尚未更改任何文件。
 english.AutostartTask=Start {#MyAppName} when Windows starts
 english.ShellMenuLabel=Open with {#MyAppName}
 english.UninstallKillFailed=A program running from the installation folder could not be stopped, so uninstall was cancelled. No files were removed.
+english.WaitForExitFailed=The running program did not exit in time, so the update was cancelled. No files were changed.
 japanese.AutostartTask=Windows の起動時に {#MyAppName} を自動で起動する
 japanese.ShellMenuLabel={#MyAppName} で開く
 japanese.UninstallKillFailed=インストールフォルダーから実行中のプログラムを終了できなかったため、アンインストールを中止しました。ファイルは削除されていません。
+japanese.WaitForExitFailed=実行中のプログラムが時間内に終了しなかったため、更新を中止しました。ファイルは変更されていません。
 
 [Tasks]
 ; Desktop shortcut is checked by default.
@@ -139,6 +144,9 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m2ts\shell\AnqueVi
 ; Finish-page "launch now" checkbox is checked by default (postinstall);
 ; silent installs skip it.
 Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+; Silent self-upgrade relaunch: only when the in-app updater passed /RELAUNCH=1.
+; The relaunched process receives the one-time report written by the updater.
+Filename: "{app}\{#MyAppExe}"; Parameters: "--update-result ""{localappdata}\anque-video-converter\updates\installed-{#MyAppVersion}.json"""; WorkingDir: "{app}"; Flags: nowait; Check: RelaunchRequested
 
 [Code]
 type
@@ -165,6 +173,8 @@ const
   WAIT_SIGNALED = 0;
   ERROR_INVALID_PARAMETER = 87;
   KILL_WAIT_MS = 10000;
+  { How long a silent self-upgrade waits for the app that launched us to exit. }
+  SELF_UPDATE_WAIT_MS = 120000;
 
 function WinOpenProcess(DesiredAccess: DWORD; InheritHandle: BOOL; ProcessId: DWORD): THandle;
   external 'OpenProcess@kernel32.dll stdcall';
@@ -186,6 +196,53 @@ function WinCloseHandle(Handle: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
 function WinGetLastError: DWORD;
   external 'GetLastError@kernel32.dll stdcall';
+
+{ True only once the process object is signaled: all its threads, windows and
+  handles are gone, so the old exe is no longer locked. OpenProcess failure is
+  not success; only "no such process" counts as already exited. }
+function WaitForPidToExit(ProcessId: DWORD; TimeoutMs: DWORD): Boolean;
+var
+  ProcessHandle: THandle;
+  WaitResult: DWORD;
+  LastError: DWORD;
+begin
+  Result := False;
+  if ProcessId = 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  ProcessHandle := WinOpenProcess(PROCESS_SYNCHRONIZE, False, ProcessId);
+  if ProcessHandle = 0 then
+  begin
+    LastError := WinGetLastError;
+    Result := LastError = ERROR_INVALID_PARAMETER;
+    Exit;
+  end;
+  WaitResult := WinWaitForSingleObject(ProcessHandle, TimeoutMs);
+  WinCloseHandle(ProcessHandle);
+  Result := WaitResult = WAIT_SIGNALED;
+end;
+
+{ Called by Setup before any file is installed. Returning a non-empty string
+  aborts the install. The in-app updater starts this installer with
+  /WAITPID=<its own pid> and then exits through its normal shutdown path. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  LauncherPid: DWORD;
+begin
+  Result := '';
+  NeedsRestart := False;
+  LauncherPid := StrToIntDef(ExpandConstant('{param:WAITPID|}'), 0);
+  if (LauncherPid <> 0) and not WaitForPidToExit(LauncherPid, SELF_UPDATE_WAIT_MS) then
+    Result := CustomMessage('WaitForExitFailed');
+end;
+
+{ Silent self-upgrade relaunch is opt-in: only /RELAUNCH=1 starts the new app. }
+function RelaunchRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
 
 { True only when ImagePath lives inside the install directory. }
 function IsInstalledImage(const ImagePath: String): Boolean;

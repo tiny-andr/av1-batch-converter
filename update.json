@@ -10,9 +10,10 @@
   },
   "downloads": {
     "windows-x86_64": {
-      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.2/anque_video_converter.exe",
-      "sha256": "8a3513d490afef7bb4b0867083823b58ce96d96f3ed4e19f790ade48cb514da3",
-      "size": 120419328
+      "name": "AnqueVideoConverter-v1.1.2-win-x64.exe",
+      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.2/AnqueVideoConverter-v1.1.2-win-x64.exe",
+      "sha256": "edace2597a1ee510b1edfc147660ac1586b4ea1af2d15644d8bea728aaf1402d",
+      "size": 82789621
     }
   }
 }

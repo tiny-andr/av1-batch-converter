@@ -1,7 +1,10 @@
 //! Static-feed updater: read one HTTPS JSON manifest, download the Windows
-//! executable it points at, verify size + SHA-256, then swap it in beside the
-//! running app and relaunch the new version with a localized result report.
+//! installer it points at, verify size + SHA-256, then launch that verified
+//! installer silently and exit through the normal window-close path. The
+//! installer waits for this process, updates the installed files and relaunches
+//! the new version with a one-time localized result report.
 //!
+//! The installer is the only update carrier. The app never swaps its own exe.
 //! No forge API (GitHub or otherwise) is called: the manifest can live on any
 //! static HTTPS host (raw.githubusercontent.com, GitHub Pages, S3, nginx…).
 
@@ -60,6 +63,19 @@ const MAX_NOTE_BYTES: usize = 48 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const WINDOWS_TARGET: &str = "windows-x86_64";
 
+/// Release artifact identity: `<product>-v<version>-<platform>-<arch>.exe`.
+/// The Inno script (`OutputBaseFilename`), `build.bat`'s expected output,
+/// `update.json` and this validator all have to name the same artifact;
+/// `tests/docs_contract.rs` locks the four places together.
+pub const INSTALLER_PRODUCT_NAME: &str = "AnqueVideoConverter";
+pub const INSTALLER_PLATFORM_TAG: &str = "win-x64";
+
+/// The one legal installer file name for a release version. The `v` belongs to
+/// the file name only; the manifest's `version` field stays plain `x.y.z`.
+pub fn installer_file_name(version: &Version) -> String {
+    format!("{INSTALLER_PRODUCT_NAME}-v{version}-{INSTALLER_PLATFORM_TAG}.exe")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalizedNotes {
     pub zh: String,
@@ -114,6 +130,8 @@ impl LocalizedNotes {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateAsset {
+    /// Bare installer file name, validated against the release naming rule.
+    pub name: String,
     pub url: String,
     pub sha256: String,
     pub size: u64,
@@ -223,8 +241,21 @@ pub fn parse_manifest(text: &str) -> Result<ReleaseManifest, UpdateError> {
         .get(WINDOWS_TARGET)
         .ok_or_else(|| UpdateError::InvalidManifest(format!("no `{WINDOWS_TARGET}` download in the manifest")))?;
     let asset = asset_value.as_object().ok_or_else(|| UpdateError::InvalidManifest("download entry must be an object".into()))?;
+    let name = asset
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| UpdateError::InvalidManifest("download `name` is missing".into()))?;
+    let expected_name = installer_file_name(&version);
+    if name != expected_name {
+        return Err(UpdateError::InvalidManifest(format!(
+            "download `name` must be the release installer `{expected_name}` for version {version} on {INSTALLER_PLATFORM_TAG}, got `{name}`"
+        )));
+    }
     let url_text = asset.get("url").and_then(Value::as_str).ok_or_else(|| UpdateError::InvalidManifest("download `url` is missing".into()))?;
-    validate_transport_url(url_text).map_err(|_| UpdateError::InvalidManifest(format!("download `url` is not an accepted https URL: {url_text}")))?;
+    let download_url = validate_transport_url(url_text).map_err(|_| UpdateError::InvalidManifest(format!("download `url` is not an accepted https URL: {url_text}")))?;
+    if download_url.path_segments().and_then(|mut segments| segments.next_back()) != Some(name) {
+        return Err(UpdateError::InvalidManifest(format!("download `url` must end with the validated asset name `{name}`: {url_text}")));
+    }
     let sha_raw = asset.get("sha256").and_then(Value::as_str).ok_or_else(|| UpdateError::InvalidManifest("download `sha256` is missing".into()))?;
     let sha256 = sha_raw.trim().to_ascii_lowercase();
     if !valid_sha256(&sha256) {
@@ -239,7 +270,7 @@ pub fn parse_manifest(text: &str) -> Result<ReleaseManifest, UpdateError> {
         channel,
         published_at,
         notes,
-        asset: UpdateAsset { url: url_text.trim().to_string(), sha256, size },
+        asset: UpdateAsset { name: name.to_string(), url: url_text.trim().to_string(), sha256, size },
     })
 }
 
@@ -382,7 +413,7 @@ pub fn updates_root() -> PathBuf {
 }
 
 fn staging_path(version: &Version, root: &Path) -> PathBuf {
-    root.join(version.to_string()).join("anque_video_converter.exe")
+    root.join(version.to_string()).join(installer_file_name(version))
 }
 
 fn remove_quiet(path: &Path) {
@@ -497,9 +528,9 @@ pub fn spawn_check(url: String) -> Receiver<UpdaterEvent> {
     rx
 }
 
-/// Download, verify, install and relaunch. Progress messages are best-effort;
-/// the UI keeps polling independently.
-pub fn spawn_install(manifest: ReleaseManifest, target_exe: PathBuf, from_version: String) -> Receiver<UpdaterEvent> {
+/// Download the installer, verify it, hand off to it and exit. Progress
+/// messages are best-effort; the UI keeps polling independently.
+pub fn spawn_install(manifest: ReleaseManifest, from_version: String) -> Receiver<UpdaterEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let version = manifest.version.clone();
@@ -513,18 +544,27 @@ pub fn spawn_install(manifest: ReleaseManifest, target_exe: PathBuf, from_versio
             return;
         }
         let _ = tx.send(UpdaterEvent::Installing { version: version.clone() });
-        let result = install_and_launch(&dest, &target_exe, &manifest, &from_version);
-        // The installed copy has been re-hashed beside the target, so neither
-        // outcome needs the staging copy any more. Retries download afresh.
-        remove_quiet(&dest);
-        if let Some(dir) = dest.parent() {
-            let _ = fs::remove_dir(dir);
-        }
-        match result {
-            Ok(report_path) => {
-                let _ = tx.send(UpdaterEvent::Installed { version, report_path });
+        let report = report_path(&version);
+        match launch_installer(&dest, &manifest, &from_version, std::process::id(), &report, |exe, args| {
+            Command::new(exe)
+                .args(args)
+                .current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| UpdateError::Install(format!("cannot start the verified installer: {e}")))
+        }) {
+            Ok(()) => {
+                // The installer owns the staged file now and may still be
+                // mapped by it; the next launch removes the staging folder.
+                let _ = tx.send(UpdaterEvent::Installed { version, report_path: report });
             }
             Err(error) => {
+                // Nothing ran (hash/size refused or spawn failed): the staged
+                // bytes are not needed, and a retry downloads them afresh.
+                remove_quiet(&dest);
+                if let Some(dir) = dest.parent() {
+                    let _ = fs::remove_dir(dir);
+                }
                 let _ = tx.send(UpdaterEvent::Failed { stage: UpdateStage::Install, version: Some(version), error });
             }
         }
@@ -556,74 +596,40 @@ fn write_report(path: &Path, from: &str, manifest: &ReleaseManifest) -> Result<(
     fs::write(path, text).map_err(|e| UpdateError::Install(e.to_string()))
 }
 
-/// Copy the verified staging file into the target directory, re-hash the copy,
-/// rename the running exe aside, move the new one into place, then launch it
-/// with `--update-result <report>`. Any failure after the first rename rolls
-/// the original executable back to its real path.
-fn install_and_launch(staged: &Path, target_exe: &Path, manifest: &ReleaseManifest, from_version: &str) -> Result<PathBuf, UpdateError> {
-    let report = report_path(&manifest.version);
-    install_with(staged, target_exe, manifest, from_version, &report, |exe, rep| {
-        Command::new(exe)
-            .arg("--update-result")
-            .arg(rep)
-            .current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| UpdateError::Install(format!("cannot launch the new version: {e}")))
-    })?;
-    Ok(report)
+/// Private switches understood by `installer/anque-video-converter.iss`.
+/// `/WAITPID` lets Setup wait for this process to leave before replacing files;
+/// `/RELAUNCH=1` starts the newly installed version after a silent upgrade.
+fn installer_arguments(launcher_pid: u32) -> Vec<String> {
+    vec![
+        "/SILENT".to_string(),
+        "/NORESTART".to_string(),
+        format!("/WAITPID={launcher_pid}"),
+        "/RELAUNCH=1".to_string(),
+    ]
 }
 
-fn install_with<F>(staged: &Path, target_exe: &Path, manifest: &ReleaseManifest, from_version: &str, report: &Path, launch: F) -> Result<(), UpdateError>
+/// Re-hash the staged installer, write the one-time result report, then start
+/// the installer. The app itself is never renamed, replaced or modified: only
+/// bytes that still match the manifest's size and SHA-256 are ever executed.
+fn launch_installer<F>(staged: &Path, manifest: &ReleaseManifest, from_version: &str, launcher_pid: u32, report: &Path, spawn: F) -> Result<(), UpdateError>
 where
-    F: FnOnce(&Path, &Path) -> Result<(), UpdateError>,
+    F: FnOnce(&Path, &[String]) -> Result<(), UpdateError>,
 {
-    let parent = target_exe.parent().ok_or_else(|| UpdateError::Install("target has no parent folder".into()))?;
-    let file_name = target_exe.file_name().ok_or_else(|| UpdateError::Install("target has no file name".into()))?;
-    let mut new_name = file_name.to_os_string();
-    new_name.push(".update-new");
-    let local_new = parent.join(new_name);
-    remove_quiet(&local_new);
-    let copied = fs::copy(staged, &local_new).map_err(|e| UpdateError::Install(format!("cannot write beside the app: {e}")))?;
-    if copied != manifest.asset.size {
-        remove_quiet(&local_new);
-        return Err(UpdateError::Install(format!("copied {copied} bytes, expected {}", manifest.asset.size)));
+    let length = fs::metadata(staged).map_err(|e| UpdateError::Io(e.to_string()))?.len();
+    if length != manifest.asset.size {
+        return Err(UpdateError::SizeMismatch { expected: manifest.asset.size, actual: length });
     }
-    let copied_hash = match hash_file(&local_new) {
-        Ok(h) => h,
-        Err(e) => {
-            remove_quiet(&local_new);
-            return Err(UpdateError::Install(e.to_string()));
-        }
-    };
-    if copied_hash != manifest.asset.sha256 {
-        remove_quiet(&local_new);
-        return Err(UpdateError::ChecksumMismatch { expected: manifest.asset.sha256.clone(), actual: copied_hash });
+    let actual_hash = hash_file(staged)?;
+    if actual_hash != manifest.asset.sha256 {
+        return Err(UpdateError::ChecksumMismatch { expected: manifest.asset.sha256.clone(), actual: actual_hash });
     }
-    let mut backup_name = file_name.to_os_string();
-    backup_name.push(format!(".old-{}", std::process::id()));
-    let backup = parent.join(backup_name);
-    remove_quiet(&backup);
-    if let Err(e) = fs::rename(target_exe, &backup) {
-        remove_quiet(&local_new);
-        return Err(UpdateError::Install(format!("cannot move the running app aside: {e}")));
-    }
-    if let Err(e) = fs::rename(&local_new, target_exe) {
-        remove_quiet(&local_new);
-        return Err(match fs::rename(&backup, target_exe) {
-            Ok(()) => UpdateError::Install(format!("cannot place the new version: {e}")),
-            Err(rb) => UpdateError::Install(format!("cannot place the new version: {e}; restoring the previous version also failed: {rb}")),
-        });
-    }
-    let prepared = write_report(report, from_version, manifest).and_then(|()| launch(target_exe, report));
-    if let Err(err) = prepared {
-        // Roll back so the next launch is still the previous, working build.
+    write_report(report, from_version, manifest)?;
+    let args = installer_arguments(launcher_pid);
+    if let Err(err) = spawn(staged, &args) {
+        // The installer never started, so no relaunched process can consume
+        // the report; the current version keeps running untouched.
         remove_quiet(report);
-        remove_quiet(target_exe);
-        return match fs::rename(&backup, target_exe) {
-            Ok(()) => Err(err),
-            Err(rb) => Err(UpdateError::Install(format!("{err}; restoring the previous version also failed: {rb}"))),
-        };
+        return Err(err);
     }
     Ok(())
 }
@@ -664,8 +670,58 @@ fn take_update_report_in(path: &Path, allowed_root: &Path) -> Option<UpdateRepor
     Some(UpdateReport { from, to, installed_at_unix, notes })
 }
 
-/// Remove `.old-<pid>` images left by earlier self-updates. The previous
-/// process may need a moment to finish unloading, so retry briefly off-thread.
+/// One cleanup pass over `updates_root()/.\<version\>/`. Only the validated
+/// installer name, its `.part` and the now-empty version folder are removed;
+/// report JSON files and anything unrecognised stay. Returns how many folders
+/// could not be removed yet (for example because the installer that launched
+/// this process is still mapped).
+fn cleanup_staging_in(root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(root) else { return 0 };
+    let mut remaining = 0usize;
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(version) = entry.file_name().to_string_lossy().parse::<Version>() else { continue };
+        let dir = entry.path();
+        let installer = dir.join(installer_file_name(&version));
+        let part = with_suffix(&installer, ".part");
+        if part.exists() && fs::remove_file(&part).is_err() {
+            remaining += 1;
+            continue;
+        }
+        if installer.exists() && fs::remove_file(&installer).is_err() {
+            remaining += 1;
+            continue;
+        }
+        if fs::remove_dir(&dir).is_err() {
+            remaining += 1;
+        }
+    }
+    remaining
+}
+
+/// Remove verified installers staged by earlier upgrades. A just-finished
+/// installer can stay mapped for a moment after relaunching the app, so retry
+/// briefly off-thread and otherwise leave the leftovers for the next launch.
+pub fn cleanup_stale_staging() {
+    let root = updates_root();
+    thread::spawn(move || {
+        for attempt in 0..20 {
+            if cleanup_staging_in(&root) == 0 {
+                return;
+            }
+            if attempt < 19 {
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    });
+}
+
+/// Remove `.old-<pid>` images left beside the app by updater versions that
+/// still replaced the running exe. The previous process may need a moment to
+/// finish unloading, so retry briefly off-thread. Current updates never create
+/// these files.
 pub fn cleanup_old_binaries() {
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(parent) = exe.parent().map(Path::to_path_buf) else { return };
@@ -705,9 +761,17 @@ mod tests {
             "channel": "stable",
             "published_at": "2026-12-20T10:00:00Z",
             "notes": { "zh": "中文说明", "ja": "日本語", "en": "English notes" },
-            "downloads": { "windows-x86_64": { "url": "https://example.test/app.exe", "sha256": "ab".repeat(32), "size": 1234 } }
+            "downloads": { "windows-x86_64": {
+                "name": "AnqueVideoConverter-v1.1.0-win-x64.exe",
+                "url": "https://example.test/v1.1.0/AnqueVideoConverter-v1.1.0-win-x64.exe",
+                "sha256": "ab".repeat(32),
+                "size": 1234
+            } }
         })
     }
+
+    const SAMPLE_NAME: &str = "AnqueVideoConverter-v1.1.0-win-x64.exe";
+    const SAMPLE_URL: &str = "https://example.test/v1.1.0/AnqueVideoConverter-v1.1.0-win-x64.exe";
 
     #[test]
     fn parses_schema_v1_and_localizes_notes() {
@@ -716,8 +780,24 @@ mod tests {
         assert_eq!(m.notes.for_lang(Lang::Zh), "中文说明");
         assert_eq!(m.notes.for_lang(Lang::Ja), "日本語");
         assert_eq!(m.notes.for_lang(Lang::En), "English notes");
+        assert_eq!(m.asset.name, SAMPLE_NAME);
+        assert_eq!(m.asset.url, SAMPLE_URL);
         assert_eq!(m.asset.size, 1234);
         assert_eq!(m.asset.sha256, "ab".repeat(32));
+    }
+
+    #[test]
+    fn installer_names_derive_only_from_the_release_version() {
+        assert_eq!(installer_file_name(&Version::new(1, 1, 2)), "AnqueVideoConverter-v1.1.2-win-x64.exe");
+        assert_eq!(installer_file_name(&Version::new(2, 0, 10)), "AnqueVideoConverter-v2.0.10-win-x64.exe");
+        // The manifest version stays plain x.y.z; only the asset name gets the v.
+        let mut v = sample();
+        v["version"] = json!("1.1.2");
+        v["downloads"]["windows-x86_64"]["name"] = json!("AnqueVideoConverter-v1.1.2-win-x64.exe");
+        v["downloads"]["windows-x86_64"]["url"] = json!("https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.2/AnqueVideoConverter-v1.1.2-win-x64.exe");
+        let m = parse_manifest(&v.to_string()).expect("release installer manifest");
+        assert_eq!(m.version.to_string(), "1.1.2");
+        assert_eq!(m.asset.name, "AnqueVideoConverter-v1.1.2-win-x64.exe");
     }
 
     #[test]
@@ -747,14 +827,63 @@ mod tests {
         let parse = |v: &Value| parse_manifest(&v.to_string());
         let mut v = sample(); v["schema"] = json!(2); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
         let mut v = sample(); v["version"] = json!("latest"); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
-        let mut v = sample(); v["downloads"]["windows-x86_64"]["url"] = json!("http://evil.example/app.exe"); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
-        let mut v = sample(); v["downloads"]["windows-x86_64"]["url"] = json!("file:///C:/app.exe"); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
+        let mut v = sample(); v["downloads"]["windows-x86_64"]["url"] = json!("http://evil.example/v1.1.0/AnqueVideoConverter-v1.1.0-win-x64.exe"); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
+        let mut v = sample(); v["downloads"]["windows-x86_64"]["url"] = json!("file:///C:/AnqueVideoConverter-v1.1.0-win-x64.exe"); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
         let mut v = sample(); v["downloads"]["windows-x86_64"]["sha256"] = json!("abc"); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
         let mut v = sample(); v["downloads"]["windows-x86_64"]["size"] = json!(0); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
         let mut v = sample(); v["notes"] = json!({}); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
         let mut v = sample(); v["channel"] = json!("beta"); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
         let mut v = sample(); v.as_object_mut().unwrap().remove("downloads"); assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))));
         assert!(matches!(parse_manifest("{not json"), Err(UpdateError::InvalidManifest(_))));
+    }
+
+    #[test]
+    fn rejects_asset_names_or_urls_that_break_the_installer_naming_rule() {
+        let parse = |v: &Value| parse_manifest(&v.to_string());
+        // Missing, legacy `-Setup-` names, a missing `v`, missing platform/arch,
+        // wrong platform spelling and a version that disagrees with the release
+        // are all refused instead of being downloaded and executed.
+        let mut v = sample();
+        v["downloads"]["windows-x86_64"].as_object_mut().unwrap().remove("name");
+        assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))), "name is required");
+        for bad_name in [
+            "AnqueVideoConverter-Setup-1.1.0.exe",
+            "AnqueVideoConverter-1.1.0-win-x64.exe",
+            "AnqueVideoConverter-v1.1.0.exe",
+            "AnqueVideoConverter-v1.1.0-win64.exe",
+            "AnqueVideoConverter-v1.1.0-windows-x64.exe",
+            "AnqueVideoConverter-v1.1.0-win-x86_64.exe",
+            "AnqueVideoConverter-v1.1.1-win-x64.exe",
+            "AnqueVideoConverter-v1.1.0-win-x64.EXE",
+            "AnqueVideoConverter-v1.1.0-win-x64.exe.part",
+            "../AnqueVideoConverter-v1.1.0-win-x64.exe",
+            "sub/AnqueVideoConverter-v1.1.0-win-x64.exe",
+            "AnqueVideoConverter-v1.1.0-win-x64 (1).exe",
+            "anquevideoconverter-v1.1.0-win-x64.exe",
+            " AnqueVideoConverter-v1.1.0-win-x64.exe",
+            "AnqueVideoConverter-v1.1.0-win-x64.exe ",
+            "AnqueVideoConverter-v1.1.0-win-x64",
+        ] {
+            let mut v = sample();
+            v["downloads"]["windows-x86_64"]["name"] = json!(bad_name);
+            v["downloads"]["windows-x86_64"]["url"] = json!(format!("https://example.test/v1.1.0/{bad_name}"));
+            assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))), "asset name must be rejected: {bad_name}");
+        }
+        // A valid bare name is not enough: the URL has to point at that name.
+        for bad_url in [
+            "https://example.test/v1.1.0/app.exe".to_string(),
+            "https://example.test/v1.1.0/AnqueVideoConverter-Setup-1.1.0.exe".to_string(),
+            "https://example.test/v1.1.0/anquevideoconverter-v1.1.0-win-x64.exe".to_string(),
+            "https://example.test/v1.1.0/AnqueVideoConverter-v1.1.0-win-x64.exe.part".to_string(),
+            "https://example.test/v1.1.0/AnqueVideoConverter-v1.1.0-win-x64.exe/extra".to_string(),
+        ] {
+            let mut v = sample();
+            v["downloads"]["windows-x86_64"]["url"] = json!(bad_url);
+            assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))), "asset URL must end in the validated name: {bad_url}");
+        }
+        let mut v = sample();
+        v["downloads"]["windows-x86_64"]["name"] = json!(42);
+        assert!(matches!(parse(&v), Err(UpdateError::InvalidManifest(_))), "name must be a string");
     }
 
     #[test]
@@ -909,19 +1038,27 @@ mod tests {
     fn future_manifest_json(version: &str, asset_url: &str) -> String {
         let mut v = sample();
         v["version"] = json!(version);
+        v["downloads"]["windows-x86_64"]["name"] = json!(installer_file_name(&Version::parse(version).unwrap()));
         v["downloads"]["windows-x86_64"]["url"] = json!(asset_url);
         v.to_string()
     }
 
     fn manifest_for(version: &str, bytes: &[u8]) -> ReleaseManifest {
+        let parsed = Version::parse(version).unwrap();
+        let name = installer_file_name(&parsed);
         let mut v = sample();
         v["version"] = json!(version);
         v["downloads"]["windows-x86_64"] = json!({
-            "url": "https://example.test/app.exe",
+            "name": name,
+            "url": format!("https://example.test/v{parsed}/{name}"),
             "sha256": sha256_hex(bytes),
             "size": bytes.len(),
         });
         parse_manifest(&v.to_string()).unwrap()
+    }
+
+    fn test_asset(url: String, sha256: String, size: u64) -> UpdateAsset {
+        UpdateAsset { name: "AnqueVideoConverter-v99.4.0-win-x64.exe".to_string(), url, sha256, size }
     }
 
     // ---------------------------------------------------------------- feed over HTTP
@@ -929,7 +1066,7 @@ mod tests {
     #[test]
     fn checks_static_manifest_over_http_and_follows_safe_redirect() {
         // The manifest points at a different host; checking only fetches JSON.
-        let future = future_manifest_json("99.4.0", "https://cdn.example.test/v99/app.exe");
+        let future = future_manifest_json("99.4.0", "https://cdn.example.test/v99/AnqueVideoConverter-v99.4.0-win-x64.exe");
         let server = TestServer::new(move |path| match path {
             "/update.json" => Raw::ok(future.clone()),
             "/latest" => Raw::status(302).header("Location", "/update.json"),
@@ -939,6 +1076,7 @@ mod tests {
         let m = check_for_update(&format!("{base}/update.json")).expect("check").expect("newer release");
         assert_eq!(m.version, Version::new(99, 4, 0));
         assert_eq!(m.notes.for_lang(Lang::Zh), "中文说明");
+        assert_eq!(m.asset.name, "AnqueVideoConverter-v99.4.0-win-x64.exe");
         assert_eq!(m.asset.sha256, "ab".repeat(32));
         let via_redirect = check_for_update(&format!("{base}/latest")).expect("redirected check").expect("newer release");
         assert_eq!(via_redirect, m);
@@ -947,8 +1085,8 @@ mod tests {
 
     #[test]
     fn feed_never_offers_same_or_prerelease_as_an_update() {
-        let same = future_manifest_json(CURRENT_VERSION, "https://cdn.example.test/app.exe");
-        let older = future_manifest_json("0.0.1", "https://cdn.example.test/app.exe");
+        let same = future_manifest_json(CURRENT_VERSION, &format!("https://cdn.example.test/v{CURRENT_VERSION}/{}", installer_file_name(&Version::parse(CURRENT_VERSION).unwrap())));
+        let older = future_manifest_json("0.0.1", "https://cdn.example.test/v0.0.1/AnqueVideoConverter-v0.0.1-win-x64.exe");
         let server = TestServer::new(move |path| match path {
             "/same.json" => Raw::ok(same.clone()),
             "/older.json" => Raw::ok(older.clone()),
@@ -988,8 +1126,9 @@ mod tests {
         let served = payload.clone();
         let server = TestServer::new(move |path| if path == "/app.exe" { Raw::ok(served.clone()) } else { Raw::status(404) });
         let dir = TempDir::new("download-ok");
-        let dest = dir.path.join("99.4.0").join("anque_video_converter.exe");
-        let asset = UpdateAsset { url: format!("{}/app.exe", server.base()), sha256: sha256_hex(&payload), size: payload.len() as u64 };
+        let dest = staging_path(&Version::new(99, 4, 0), &dir.path);
+        assert_eq!(dest.file_name().unwrap(), "AnqueVideoConverter-v99.4.0-win-x64.exe");
+        let asset = test_asset(format!("{}/app.exe", server.base()), sha256_hex(&payload), payload.len() as u64);
         let mut calls: Vec<(u64, u64)> = Vec::new();
         download_verified(&asset, &dest, |received, total| calls.push((received, total))).expect("download");
         assert_eq!(fs::read(&dest).unwrap(), payload);
@@ -1004,7 +1143,7 @@ mod tests {
         let replacement = b"MZ replacement payload".to_vec();
         let served = replacement.clone();
         let server2 = TestServer::new(move |_| Raw::ok(served.clone()));
-        let asset2 = UpdateAsset { url: format!("{}/next.exe", server2.base()), sha256: sha256_hex(&replacement), size: replacement.len() as u64 };
+        let asset2 = test_asset(format!("{}/next.exe", server2.base()), sha256_hex(&replacement), replacement.len() as u64);
         download_verified(&asset2, &dest, |_, _| {}).expect("replace staged file");
         assert_eq!(fs::read(&dest).unwrap(), replacement);
     }
@@ -1021,7 +1160,7 @@ mod tests {
         let dest = dir.path.join("stage").join("app.exe");
         let good_sha = sha256_hex(&payload);
         let good_size = payload.len() as u64;
-        let good_asset = move |url: String| UpdateAsset { url, sha256: good_sha.clone(), size: good_size };
+        let good_asset = move |url: String| test_asset(url, good_sha.clone(), good_size);
 
         let err = download_verified(&good_asset(format!("{}/app.exe", checksum_server.base())), &dest, |_, _| {}).unwrap_err();
         match err {
@@ -1037,7 +1176,7 @@ mod tests {
 
         let not_exe_server = TestServer::new(|_| Raw::ok(b"NZ definitely not a windows executable".to_vec()));
         let not_exe = b"NZ definitely not a windows executable";
-        let asset = UpdateAsset { url: format!("{}/app.exe", not_exe_server.base()), sha256: sha256_hex(not_exe), size: not_exe.len() as u64 };
+        let asset = test_asset(format!("{}/app.exe", not_exe_server.base()), sha256_hex(not_exe), not_exe.len() as u64);
         assert!(matches!(download_verified(&asset, &dest, |_, _| {}), Err(UpdateError::InvalidBinary)));
         assert!(!dest.exists());
         assert!(!with_suffix(&dest, ".part").exists());
@@ -1069,46 +1208,70 @@ mod tests {
         let dir = TempDir::new("download-redirect");
         let dest = dir.path.join("app.exe");
         let base = server.base();
-        let mut asset = UpdateAsset { url: format!("{base}/download"), sha256: sha256_hex(&payload), size: payload.len() as u64 };
+        let mut asset = test_asset(format!("{base}/download"), sha256_hex(&payload), payload.len() as u64);
         download_verified(&asset, &dest, |_, _| {}).expect("safe redirect");
         assert_eq!(fs::read(&dest).unwrap(), payload);
         asset.url = format!("{base}/insecure");
         assert!(matches!(download_verified(&asset, &dest, |_, _| {}), Err(UpdateError::InvalidUrl(_))));
     }
 
-    // ---------------------------------------------------------------- install / rollback / report
+    #[test]
+    fn cleanup_removes_only_stale_verified_staging_and_keeps_reports() {
+        let dir = TempDir::new("staging-cleanup");
+        let root = dir.path.join("updates");
+        let version = Version::new(9, 8, 7);
+        let staged = staging_path(&version, &root);
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(&staged, b"MZ stale installer").unwrap();
+        fs::write(with_suffix(&staged, ".part"), b"partial").unwrap();
+        let report = root.join("installed-9.8.7.json");
+        fs::write(&report, b"{}").unwrap();
+        let notes = root.join("notes").join("keep.txt");
+        fs::create_dir_all(notes.parent().unwrap()).unwrap();
+        fs::write(&notes, b"not ours").unwrap();
+        assert_eq!(cleanup_staging_in(&root), 0);
+        assert!(!staged.exists());
+        assert!(!with_suffix(&staged, ".part").exists());
+        assert!(!staged.parent().unwrap().exists(), "empty version folder is removed");
+        assert!(report.exists(), "hand-off reports are not staging leftovers");
+        assert!(notes.exists(), "unrecognised folders are never touched");
+    }
+
+    // ---------------------------------------------------------------- installer handoff / report
 
     #[test]
-    fn install_swaps_binary_rehashes_copy_and_hands_off_localized_report() {
-        let dir = TempDir::new("install-ok");
-        let target = dir.path.join("anque_video_converter.exe");
-        let original = b"MZ previous working version".to_vec();
-        let new_bytes = b"MZ next verified version with release notes".to_vec();
-        fs::write(&target, &original).unwrap();
-        let staged = dir.path.join("stage").join("download.exe");
+    fn updater_hands_off_to_the_rehashed_installer_with_private_switches() {
+        let dir = TempDir::new("installer-handoff");
+        let bytes = b"MZ verified installer payload".to_vec();
+        let manifest = manifest_for("9.4.0", &bytes);
+        let staged = staging_path(&manifest.version, &dir.path);
         fs::create_dir_all(staged.parent().unwrap()).unwrap();
-        fs::write(&staged, &new_bytes).unwrap();
+        fs::write(&staged, &bytes).unwrap();
+        // The installed main exe belongs to Setup from here on; the updater
+        // itself must never rename, replace or modify it.
+        let installed = dir.path.join("app").join("anque_video_converter.exe");
+        fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        let original = b"MZ installed previous version".to_vec();
+        fs::write(&installed, &original).unwrap();
         let report_dir = dir.path.join("updates");
         fs::create_dir_all(&report_dir).unwrap();
         let report = report_dir.join("installed-9.4.0.json");
-        let manifest = manifest_for("9.4.0", &new_bytes);
-        let backup = with_suffix(&target, &format!(".old-{}", std::process::id()));
-        let local_new = with_suffix(&target, ".update-new");
+        let pid = std::process::id();
         let mut launched = false;
-        install_with(&staged, &target, &manifest, "1.0.2", &report, |exe, rep| {
+        launch_installer(&staged, &manifest, "1.0.2", pid, &report, |exe, args| {
             launched = true;
-            // At launch time the real target already holds the new version and
-            // the report the new process will read is on disk.
-            assert_eq!(fs::read(exe).unwrap(), new_bytes);
-            assert_eq!(fs::read(&backup).unwrap(), original);
-            assert!(rep.exists());
+            assert_eq!(exe, staged.as_path());
+            assert_eq!(args, ["/SILENT".to_string(), "/NORESTART".to_string(), format!("/WAITPID={pid}"), "/RELAUNCH=1".to_string()]);
+            // The report the relaunched app will read is already on disk, and
+            // Setup is pointed at the re-hashed staging file.
+            assert!(report.exists());
+            assert_eq!(fs::read(exe).unwrap(), bytes);
             Ok(())
         })
-        .expect("install");
+        .expect("handoff");
         assert!(launched);
-        assert_eq!(fs::read(&target).unwrap(), new_bytes);
-        assert_eq!(fs::read(&backup).unwrap(), original);
-        assert!(!local_new.exists());
+        assert_eq!(fs::read(&installed).unwrap(), original, "updater must not replace the running app exe");
+        assert_eq!(fs::read(&staged).unwrap(), bytes, "the installer owns its staged file after handoff");
 
         let parsed = take_update_report_in(&report, &report_dir).expect("valid report inside updates folder");
         assert_eq!(parsed.from, "1.0.2");
@@ -1123,43 +1286,57 @@ mod tests {
     }
 
     #[test]
-    fn launch_failure_rolls_back_to_original_binary_and_removes_report() {
-        let dir = TempDir::new("install-rollback");
-        let target = dir.path.join("anque_video_converter.exe");
-        let original = b"MZ still-working original".to_vec();
-        let new_bytes = b"MZ candidate that fails to spawn".to_vec();
-        fs::write(&target, &original).unwrap();
-        let staged = dir.path.join("download.exe");
-        fs::write(&staged, &new_bytes).unwrap();
+    fn installer_launch_failure_removes_the_report_and_keeps_the_current_version() {
+        let dir = TempDir::new("installer-spawn-fail");
+        let bytes = b"MZ installer that cannot be spawned".to_vec();
+        let manifest = manifest_for("9.5.0", &bytes);
+        let staged = staging_path(&manifest.version, &dir.path);
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(&staged, &bytes).unwrap();
         let report = dir.path.join("updates").join("installed-9.5.0.json");
-        let manifest = manifest_for("9.5.0", &new_bytes);
-        let err = install_with(&staged, &target, &manifest, "1.0.2", &report, |_, _| Err(UpdateError::Install("simulated launch failure".into()))).unwrap_err();
+        let err = launch_installer(&staged, &manifest, "1.0.2", std::process::id(), &report, |_, _| Err(UpdateError::Install("simulated launch failure".into()))).unwrap_err();
         assert!(matches!(err, UpdateError::Install(ref m) if m.contains("simulated launch failure")), "{err}");
-        assert_eq!(fs::read(&target).unwrap(), original, "previous binary must be restored");
-        assert!(!with_suffix(&target, &format!(".old-{}", std::process::id())).exists(), "backup is moved back, not duplicated");
-        assert!(!with_suffix(&target, ".update-new").exists());
-        assert!(!report.exists(), "failed launch must not leave a success report behind");
+        assert!(!report.exists(), "a failed spawn must not leave a success report behind");
+        assert!(staged.exists(), "the caller decides how to clean up the unexecuted download");
     }
 
     #[test]
-    fn install_refuses_a_side_copy_that_does_not_match_the_manifest() {
-        let dir = TempDir::new("install-tamper");
-        let target = dir.path.join("anque_video_converter.exe");
-        let original = b"MZ original untouched".to_vec();
-        let staged_bytes = b"MZ altered after verification".to_vec();
-        fs::write(&target, &original).unwrap();
-        let staged = dir.path.join("download.exe");
-        fs::write(&staged, &staged_bytes).unwrap();
-        let mut manifest = manifest_for("9.6.0", &staged_bytes);
-        manifest.asset.sha256 = "0".repeat(64);
+    fn tampered_or_truncated_staged_installer_is_never_executed() {
+        let dir = TempDir::new("installer-tamper");
+        let bytes = b"MZ installer bytes verified at download time".to_vec();
+        let manifest = manifest_for("9.6.0", &bytes);
+        let staged = staging_path(&manifest.version, &dir.path);
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(&staged, &bytes).unwrap();
         let report = dir.path.join("updates").join("installed-9.6.0.json");
-        let err = install_with(&staged, &target, &manifest, "1.0.2", &report, |_, _| -> Result<(), UpdateError> { panic!("must not launch an unverified copy") }).unwrap_err();
+        fn never(_: &Path, _: &[String]) -> Result<(), UpdateError> {
+            panic!("must not launch an unverified installer")
+        }
+
+        // The manifest hash disagrees with the staged bytes.
+        let mut bad_hash = manifest.clone();
+        bad_hash.asset.sha256 = "0".repeat(64);
+        let err = launch_installer(&staged, &bad_hash, "1.0.2", std::process::id(), &report, never).unwrap_err();
         assert!(matches!(err, UpdateError::ChecksumMismatch { .. }), "{err}");
-        assert_eq!(fs::read(&target).unwrap(), original);
-        assert!(!with_suffix(&target, ".update-new").exists());
-        assert!(!with_suffix(&target, &format!(".old-{}", std::process::id())).exists());
         assert!(!report.exists());
-        assert!(staged.exists(), "the staging file itself is left for the caller to clean up");
+
+        // The staged file was altered after download (same length, new hash).
+        let mut altered = bytes.clone();
+        *altered.last_mut().unwrap() ^= 0x5A;
+        fs::write(&staged, &altered).unwrap();
+        let err = launch_installer(&staged, &manifest, "1.0.2", std::process::id(), &report, never).unwrap_err();
+        assert!(matches!(err, UpdateError::ChecksumMismatch { .. }), "{err}");
+        assert!(!report.exists());
+
+        // The staged file is shorter or longer than the manifest says.
+        fs::write(&staged, &bytes[..bytes.len() - 1]).unwrap();
+        let err = launch_installer(&staged, &manifest, "1.0.2", std::process::id(), &report, never).unwrap_err();
+        assert!(matches!(err, UpdateError::SizeMismatch { .. }), "{err}");
+        assert!(!report.exists());
+        fs::write(&staged, [bytes.as_slice(), b"extra"].concat()).unwrap();
+        let err = launch_installer(&staged, &manifest, "1.0.2", std::process::id(), &report, never).unwrap_err();
+        assert!(matches!(err, UpdateError::SizeMismatch { .. }), "{err}");
+        assert!(!report.exists());
     }
 
     #[test]

@@ -180,6 +180,67 @@ fn update_manifest_version_matches_package_version() {
     );
 }
 
+#[test]
+fn installer_artifact_name_is_shared_by_inno_build_manifest_and_updater() {
+    let version = update::CURRENT_VERSION;
+    // Fixed release rule: <product>-v<version>-<platform>-<arch>.exe for the
+    // Windows x64 installer. The manifest `version` stays plain x.y.z.
+    let artifact = format!("AnqueVideoConverter-v{version}-win-x64.exe");
+
+    let script = fs::read_to_string(repo_root().join("installer/anque-video-converter.iss")).expect("read installer/anque-video-converter.iss");
+    let output = script
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("OutputBaseFilename="))
+        .expect("installer script has OutputBaseFilename");
+    assert_eq!(
+        output, "OutputBaseFilename=AnqueVideoConverter-v{#MyAppVersion}-win-x64",
+        "Inno must derive the installer name from the version passed by build.bat and the fixed win-x64 tag, not from an old -Setup- template"
+    );
+
+    let build = fs::read_to_string(repo_root().join("build.bat")).expect("read build.bat");
+    // build.bat reads APP_VERSION from Cargo.toml (the same source Cargo uses
+    // for CURRENT_VERSION) and passes it to ISCC as MyAppVersion.
+    let build_artifact = artifact.replace(&format!("-v{version}-"), "-v%APP_VERSION%-");
+    let expected_path = format!("set \"INSTALLER=dist\\{build_artifact}\"");
+    assert!(
+        build.lines().any(|line| line.trim() == expected_path),
+        "build.bat must expect dist\\{build_artifact}, which expands to dist\\{artifact} for this checkout; `AnqueVideoConverter-Setup-...` is retired"
+    );
+    assert!(build.contains("tokens=3 delims= ") && build.contains("Cargo.toml") && build.contains("/DMyAppVersion=%APP_VERSION%"), "build.bat must keep deriving the installer version from Cargo.toml");
+
+    let text = fs::read_to_string(repo_root().join("update.json")).expect("read update.json");
+    let manifest = update::parse_manifest(&text).expect("update.json passes the app's own manifest validation");
+    assert_eq!(manifest.version.to_string(), version, "the manifest version stays plain {version}, without the file-name v prefix");
+    assert_eq!(manifest.asset.name, artifact, "update.json asset name must be the fixed installer name");
+    assert_eq!(
+        manifest.asset.url,
+        format!("https://github.com/tiny-andr/anque-video-converter/releases/download/v{version}/{artifact}"),
+        "update.json asset URL must point at this release's installer asset"
+    );
+    assert_eq!(update::installer_file_name(&manifest.version), artifact, "the app derives the same asset name from the manifest version");
+}
+
+#[test]
+fn installer_accepts_the_silent_self_upgrade_switches_the_updater_sends() {
+    // src/update.rs starts the verified installer with /SILENT /NORESTART
+    // /WAITPID=<pid> /RELAUNCH=1 and writes the report at this path in
+    // %LOCALAPPDATA%; the Inno script must understand and honour that hand-off.
+    let script = fs::read_to_string(repo_root().join("installer/anque-video-converter.iss")).expect("read installer/anque-video-converter.iss");
+    assert!(script.contains("function PrepareToInstall(var NeedsRestart: Boolean): String;"), "Setup must wait for the updater process before replacing files");
+    assert!(script.contains("ExpandConstant('{param:WAITPID|}')"), "PrepareToInstall must read the updater's private /WAITPID=<pid> switch");
+    assert!(script.contains("function RelaunchRequested: Boolean;") && script.contains("ExpandConstant('{param:RELAUNCH|0}') = '1'"), "silent upgrades must relaunch only for /RELAUNCH=1");
+    assert!(
+        script.contains("--update-result \"\"{localappdata}\\anque-video-converter\\updates\\installed-{#MyAppVersion}.json\"\""),
+        "the relaunched app must receive the one-time report written by the updater"
+    );
+    assert!(script.contains("WaitForPidToExit(LauncherPid, SELF_UPDATE_WAIT_MS)"), "Setup must wait on the updater process object, not sleep");
+    let source = fs::read_to_string(repo_root().join("src/update.rs")).expect("read src/update.rs");
+    for flag in ["\"/SILENT\"", "\"/NORESTART\"", "format!(\"/WAITPID={launcher_pid}\")", "\"/RELAUNCH=1\""] {
+        assert!(source.contains(flag), "src/update.rs must keep passing {flag} to the installer");
+    }
+}
+
 fn local_link_targets(line: &str) -> Vec<String> {
     let mut targets = Vec::new();
     let mut rest = line;

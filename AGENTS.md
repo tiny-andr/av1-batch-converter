@@ -29,7 +29,7 @@ Windows 10/11 x64 原生桌面应用：Rust + egui/eframe（glow），纯 Rust �
 - **保持轻量单 exe**：Rust + egui + 自带 FFmpeg 子进程；不引入重型运行时。libmpv 只给剪辑预览用，进剪辑窗才按需加载、关闭即销毁；普通启动和批量转换不加载。新增依赖、二进制体积、常驻内存要提前说明。
 - **内存敏感**：用户关注内存占用。方案阶段主动指出可能增大内存的设计（整片进内存、大缓冲/浮点帧、并发倍数、GPU 上下文驻留等），并给规避办法；完成后实测峰值，不拿逻辑推演冒充实测。
 - **安静联网**：唯一联网是更新检查，静态 HTTPS 清单、用户确认后下载并校验 SHA-256；不加账号、遥测、上传、GitHub API 调用。
-- **只发安装包，不发单文件版**：Release 只发布 Windows 安装包 `AnqueVideoConverter-Setup-<版本>.exe`；不发布、不生成单文件独立版 exe，不把 `target\release\anque_video_converter.exe` 当交付物或 Release 附件。
+- **只发安装包，不发单文件版**：Release 只发布 Windows 安装包 `AnqueVideoConverter-v<版本>-win-x64.exe`（固定规则 `<产品名称>-v<版本号>-<平台>-<架构>.exe`，版本号不带 `v`，Windows x64 标签固定 `win-x64`）；不发布、不生成单文件独立版 exe，不把 `target\release\anque_video_converter.exe` 当交付物或 Release 附件。`installer\anque-video-converter.iss` 的 `OutputBaseFilename`、`build.bat` 的期望路径、`update.json` 的 `downloads.windows-x86_64.name`/`url` 与 `src\update.rs` 的校验必须同名同版本。
 - **暂停语义如实**：暂停是会话内冻结 FFmpeg 子进程，释放 CPU 不保证释放内存，不是磁盘检查点；不要宣传成跨重启续转。
 - **隐私**：用户的真实媒体路径（NAS/私人目录等）不得写进受版本控制的文件、测试夹具、注释或提交信息；只能写进被忽略的 `tmp/` 下的工作记录。真实影片只做只读探测；验收用合成小样本或短小样片，别把几十 GB 正片入队等待转换。
 
@@ -84,6 +84,7 @@ Windows 10/11 x64 原生桌面应用：Rust + egui/eframe（glow），纯 Rust �
 | `target/release/anque_video_converter.exe` 只能来自不带 `test-hooks` 的 release 构建 | `build.rs` 对 release + `test-hooks` 直接报错并给出 debug 命令；CI 同跑负向构建检查 |
 | 文档里的三语键、占位符、调色板、版本与相对链接和代码一致 | `tests/core.rs::strings_have_unique_keys_and_every_language`、`format_placeholders_match_across_languages`；`tests/docs_contract.rs`（色板=`theme.rs`、`update.json`=`Cargo.toml`、相对链接可解析） |
 | libx265 CPU 的质量档与目标大小路径都必须带 `bframes=0`；能力与降级靠真实试跑，不猜 | `tests/formats_core.rs::libx265_cpu_tiers_disable_b_frames_for_lossless_segmentation`、`target_size::tests::*`；真实 FFmpeg E2E 是 `#[ignore]`，改到对应管线时按第 4 节按需实跑，不能拿默认套件冒充实测 |
+| 安装包固定命名 `AnqueVideoConverter-v<版本>-win-x64.exe`，Inno、构建脚本、更新清单与应用内校验四处一致；更新只经已校验安装器静默交接，应用不替换自身 exe | `tests/docs_contract.rs::installer_artifact_name_is_shared_by_inno_build_manifest_and_updater`、`installer_accepts_the_silent_self_upgrade_switches_the_updater_sends`；`src/update.rs` 的清单命名与安装器交接单测 |
 | 成片绝不覆盖已有文件，原片只读 | `tests/core.rs::existing_file_in_the_output_folder_is_not_replaced`、`existing_file_is_never_reused`、`work_name_never_collides_with_final`；真实发布走 `naming.rs` + `worker.rs` 的原子不覆盖路径 |
 | 每次改完编译规范 release 二进制并实测 | 第 4 节 release 命令；这是交付动作，没有测试能替操作者确认 `target/release` 已被更新。带 `test-hooks` 的构建不再能污染它 |
 | 未经本轮明确同意不执行 `git add/commit/amend/merge/reset/push`；真实媒体路径、私有目录不进入受版本控制文件 | 需要判断与授权，无仓库内自动强制；评审和提交者自行把关 |

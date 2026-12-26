@@ -17,7 +17,7 @@ description: 使用 Anque Video Converter 原生无头 CLI 完成 Windows 视频
 获取顺序：
 
 1. 先看当前工作区/项目内是否已有 `target/release/anque_video_converter.exe`（或项目自带的正式发行程序），它通常就是最新可用二进制。
-2. 需要下载时，从上面的仓库进入 Releases，下载正式版的 `anque_video_converter.exe` 或安装包；仓库根目录的 `update.json` 给出当前稳定版资产直链和 SHA-256，可用作核对。
+2. 需要下载时，从上面的仓库进入 Releases，下载正式版安装包 `AnqueVideoConverter-v<版本>-win-x64.exe` 并安装；Release 不再单独发布 `anque_video_converter.exe`，它是安装后的主程序名。仓库根目录的 `update.json` 的 `downloads.windows-x86_64` 给出当前稳定版安装包的 `name`、直链 `url`、`size` 和 `sha256`，可用作核对；装好后用安装目录里的 `anque_video_converter.exe` 执行下面的 CLI 命令。
 3. Releases 可能落后于源码。若下载的程序不认识子命令或 `--help` 没有立即返回无头帮助，说明拿到的是没有 CLI 的旧版；不要对它试 GUI、不要另写 Python/FFmpeg 外壳。检出**包含本 skill 和 `src/cli/` 的源码分支或提交**，按 `DEVELOPMENT.md` 构建正式版：
 
 ```powershell
